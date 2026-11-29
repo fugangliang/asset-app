@@ -305,3 +305,14 @@ test('ファンド出資: 推移は初回入力日・各月末・今日、最終
   assert.deepEqual(se.map((p) => p.distributed), [0, 0, 0, 30]);
   near(se[3].nav, L.pfSummary(c, fund, txs).nav);
 });
+test('ファンド出資: キャリー分（払込なし）は見込み額と受取の合計が出て、倍率・IRRは出ない', () => {
+  const fund = { id: 'p', cur: 'JPY', commitment: 1000 };
+  const carry = [{ fund: 'p', part: 'carry', kind: 'nav', date: '2025-06-30', amount: 100 }, { fund: 'p', part: 'carry', kind: 'dist', date: '2025-09-01', amount: 30 }];
+  const k = L.pfSummary(pfCtx('2026-01-01'), fund, carry);
+  near(k.nav, 70); near(k.distributed, 30); near(k.gross, 100); assert.equal(k.navEst, true);
+  assert.equal(k.tvpi, null); assert.equal(k.irr, null); assert.equal(k.pnl, null); near(k.called, 0);
+  const t = L.pfTotal(pfCtx('2026-01-01'), [fund], carry);
+  near(t.gross, 100); assert.equal(t.tvpi, null);
+  // 受取だけ（見込み未入力）でも評価額は0未満にならない
+  near(L.pfSummary(pfCtx('2026-01-01'), fund, [carry[1]]).gross, 30);
+});

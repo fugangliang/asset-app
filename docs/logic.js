@@ -274,7 +274,8 @@
 
   // ---------- 非上場ファンドへの出資（時価の自動取得なし・評価額は手入力のNAV） ----------
   // fund = { id, name, cur: 'JPY'|'USD', commitment(ファンド通貨・任意) }
-  // tx   = { id, fund, kind: 'call'(払込) | 'dist'(分配) | 'nav'(評価額の報告), date, amount(ファンド通貨), fx(円/ドル・任意) }
+  // tx   = { id, fund, kind: 'call'(払込) | 'dist'(分配) | 'nav'(評価額の報告), date, amount(ファンド通貨), fx(円/ドル・任意), part }
+  // part='carry' はキャリー分（nav=未受取の見込み額・dist=受取）。出資分とは別に集計する（呼び出し側で分けて渡す）
   const pfCur = (fund) => (fund.cur === 'USD' ? 'USD' : 'JPY');
   /** ファンド通貨の金額を cur('JPY'|'USD') へ換算。為替がなければ null（黙って0にしない） */
   function pfConv(ctx, fund, amount, date, fxOverride, cur) {
@@ -321,6 +322,7 @@
     const days = first ? (toMs(ctx.today) - toMs(first)) / DAY : 0;
     return {
       cur, nav, navDate: st.navDate, navEst: st.est, called, distributed, missing, first, days, flows,
+      gross: missing ? null : nav + distributed, // 評価額＋受取済み（払込がないキャリー分でも出る）
       commitment: hasC ? pfConv(ctx, fund, fund.commitment, ctx.today, null, cur) : null,
       unfunded: hasC ? pfConv(ctx, fund, Math.max(0, fund.commitment - st.called), ctx.today, null, cur) : null,
       calledPct: hasC && fund.commitment > 0 ? st.called / fund.commitment : null,
@@ -343,6 +345,7 @@
     }
     const ok = !t.missing && t.called > 0;
     const days = t.first ? (toMs(ctx.today) - toMs(t.first)) / DAY : 0;
+    t.gross = t.missing ? null : t.nav + t.distributed;
     t.pnl = ok ? t.nav + t.distributed - t.called : null;
     t.pct = ok ? t.pnl / t.called : null;
     t.tvpi = ok ? (t.nav + t.distributed) / t.called : null;
