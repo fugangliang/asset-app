@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = self.Logic, Sync = self.Sync, Chart = self.Chart;
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const K_DATA = 'asset-app:data', K_SET = 'asset-app:settings', K_PREF = 'asset-app:prefs';
   const ACCOUNTS = [
     { id: 'nisa_t', label: 'NISA つみたて投資枠' }, { id: 'nisa_g', label: 'NISA 成長投資枠' },
@@ -24,13 +24,20 @@
 
   // ---------- 状態 ----------
   const S = {
-    data: { v: 1, assets: {}, entries: [], updatedAt: null },
+    data: { v: 1, assets: {}, entries: [], pfunds: {}, pfTx: [], updatedAt: null },
     settings: { owner: 'fugangliang', repo: 'asset-app-data', token: '', pass: '' },
     prices: {}, status: null, index: null,
     range: '1Y', allocBy: 'account', cur: 'JPY', hideIdeco: false, form: null, busy: false, lastError: null,
   };
+  /** 旧版のデータ（ファンド出資の欄がない）を読んでも壊れないよう補う */
+  function norm(d) {
+    if (!d.pfunds || typeof d.pfunds !== 'object') d.pfunds = {};
+    if (!Array.isArray(d.pfTx)) d.pfTx = [];
+    return d;
+  }
+  const dataCount = () => S.data.entries.length + S.data.pfTx.length + Object.keys(S.data.pfunds).length;
   function loadLocal() {
-    try { const d = JSON.parse(localStorage.getItem(K_DATA)); if (d && d.entries) S.data = d; } catch (e) { /* 初回 */ }
+    try { const d = JSON.parse(localStorage.getItem(K_DATA)); if (d && d.entries) S.data = norm(d); } catch (e) { /* 初回 */ }
     try { Object.assign(S.settings, JSON.parse(localStorage.getItem(K_SET)) || {}); } catch (e) { /* 初回 */ }
     try { const p = JSON.parse(localStorage.getItem(K_PREF)) || {}; if (p.cur === 'USD') S.cur = 'USD'; S.hideIdeco = !!p.hideIdeco; } catch (e) { /* 初回 */ }
     Sync.setConfig(S.settings);
@@ -52,7 +59,14 @@
         { id: 'd3', kind: 'lot', symbol: 'VOO', account: 'tokutei', date: '2022-06-15', qty: 20, price: null, fx: null },
         { id: 'd4', kind: 'lot', symbol: 'AAPL', account: 'nisa_g', date: '2024-03-01', qty: 30, price: 179.66, fx: 150.1 },
         { id: 'd5', kind: 'lot', symbol: 'BTC-USD', account: 'crypto', date: '2023-10-02', qty: 0.15, amount: 620000, price: null, fx: null },
-        { id: 'd6', kind: 'sell', symbol: 'AAPL', account: 'nisa_g', date: '2025-06-02', qty: 10, price: null, fx: null, amount: null }] };
+        { id: 'd6', kind: 'sell', symbol: 'AAPL', account: 'nisa_g', date: '2025-06-02', qty: 10, price: null, fx: null, amount: null }],
+      pfunds: { p1: { id: 'p1', name: 'デモ・バイアウト1号ファンド', cur: 'JPY', commitment: 10000000 }, p2: { id: 'p2', name: 'Demo Growth Fund II', cur: 'USD', commitment: 100000 } },
+      pfTx: [
+        { id: 't1', fund: 'p1', kind: 'call', date: '2022-04-15', amount: 3000000, fx: null }, { id: 't2', fund: 'p1', kind: 'call', date: '2023-06-20', amount: 2500000, fx: null },
+        { id: 't3', fund: 'p1', kind: 'nav', date: '2023-12-31', amount: 6100000, fx: null }, { id: 't4', fund: 'p1', kind: 'call', date: '2024-09-10', amount: 2000000, fx: null },
+        { id: 't5', fund: 'p1', kind: 'dist', date: '2025-03-25', amount: 1800000, fx: null }, { id: 't6', fund: 'p1', kind: 'nav', date: '2025-09-30', amount: 8400000, fx: null },
+        { id: 't7', fund: 'p2', kind: 'call', date: '2024-02-01', amount: 30000, fx: null }, { id: 't8', fund: 'p2', kind: 'call', date: '2025-05-12', amount: 25000, fx: 146.2 },
+        { id: 't9', fund: 'p2', kind: 'nav', date: '2025-06-30', amount: 61000, fx: null }] };
   }
 
   // ---------- 表示ヘルパ ----------
@@ -74,6 +88,14 @@
   const money = (n) => (S.cur !== 'USD' ? yen(n) : n == null || !isFinite(n) ? '—' : (n < 0 ? '−' : '') + usd(n));
   const sMoney = (n) => (S.cur !== 'USD' ? sYen(n) : n == null || !isFinite(n) ? '—' : (n >= 0 ? '+' : '−') + usd(n));
   const axisMoney = (v) => { if (S.cur !== 'USD') return axisYen(v); const a = Math.abs(v); return '$' + (a >= 1e6 ? (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + 'M' : a >= 1e3 ? Math.round(v / 1e3).toLocaleString() + 'K' : Math.round(v)); };
+  // 通貨を指定した金額表示（ファンド通貨建ての表示用）
+  const cMoney = (cur, n) => (n == null || !isFinite(n) ? '—' : cur === 'USD' ? (n < 0 ? '−' : '') + usd(n) : yen(n));
+  const mult = (x) => (x == null || !isFinite(x) ? '—' : x.toFixed(2) + 'x');
+  const PF_KIND = { call: '払込', dist: '分配', nav: 'NAV（評価額）' };
+  const CUR_LABEL = { JPY: '円建て', USD: '米ドル建て' };
+  const pfList = () => Object.keys(S.data.pfunds).map((k) => S.data.pfunds[k]);
+  const pfTxOf = (id) => S.data.pfTx.filter((t) => t.fund === id);
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   let toastTimer;
   function toast(msg, ms) {
     const t = $('#toast'); t.textContent = msg; t.classList.add('show');
@@ -187,7 +209,7 @@
     if (!env) { if (!auto) toast('クラウドにバックアップがありません'); return false; }
     const d = JSON.parse(await Sync.decrypt(S.settings.pass, env));
     if (!d || !Array.isArray(d.entries)) throw new Error('バックアップの形式が不正');
-    S.data = d; localStorage.setItem(K_DATA, JSON.stringify(S.data));
+    S.data = norm(d); localStorage.setItem(K_DATA, JSON.stringify(S.data));
     return true;
   }
   /** 別端末で更新されたバックアップがあれば取り込む（端末が空なら自動、そうでなければ確認） */
@@ -197,7 +219,7 @@
     if (!env || !env.updatedAt) return;
     const local = S.data.updatedAt || '';
     if (env.updatedAt <= local) return;
-    if (S.data.entries.length && !confirm('クラウドに、この端末より新しいデータがあります。取り込みますか？\n（この端末の現在のデータは置き換えられます）')) return;
+    if (dataCount() && !confirm('クラウドに、この端末より新しいデータがあります。取り込みますか？\n（この端末の現在のデータは置き換えられます）')) return;
     await restoreCloud(true);
     toast('クラウドのデータを取り込みました');
     setTimeout(() => refresh(false), 50);
@@ -236,7 +258,9 @@
     if (!S.data.entries.length) {
       return `<h1>資産ダッシュボード</h1>${statusBanner(c)}<div class="card"><p style="margin-top:0">まだ資産が登録されていません。</p>
         <p class="muted small">銘柄・購入日・数量・単価、または毎月の積立額を入力すると、時価・損益・IRRを自動計算します。</p>
-        <a class="btn" href="#/add">最初の資産を登録</a></div>`;
+        <a class="btn" href="#/add">最初の資産を登録</a></div>
+        ${pfList().length ? `<div class="row" style="margin-bottom:10px"><div class="chips"><button class="chip" data-cur="JPY" aria-pressed="${S.cur !== 'USD'}">円</button><button class="chip" data-cur="USD" aria-pressed="${S.cur === 'USD'}">ドル</button></div></div>` : ''}
+        ${pfCard(c)}`;
     }
     const tot = L.summarize(c, A, ev);
     const syms = Array.from(new Set(ents.map((e) => e.symbol))).map((s) => ({ a: A[s], s: L.summarize(c, A, ev.filter((e) => e.symbol === s)), accs: Array.from(new Set(ents.filter((e) => e.symbol === s).map((e) => e.account))) }))
@@ -292,7 +316,33 @@
             <div class="small ${cls(x.s.sells && x.s.units === 0 ? x.s.realized : x.s.pnl)}">${x.s.missing ? '価格未取得' : x.s.sells && x.s.units === 0 ? '実現 ' + sMoney(x.s.realized) : sMoney(x.s.pnl) + '（' + sPct(x.s.pct) + '）'}</div>
             <div class="tiny">IRR ${sPct(x.s.irr)}</div></div></a>`).join('')}
       </div>
+      ${pfCard(c)}
       <p class="tiny" style="text-align:center">IRRは購入・積立を出金、現在の評価額を入金とみなした年率の内部収益率（保有30日未満は非表示）。売却は受取額を入金として反映し、投資元本は口座ごとの平均取得単価で減額。分配金・配当・税は未反映。${S.cur === 'USD' ? '<br>ドル表示：投資元本は各購入日の為替、評価額は直近の為替（ECB参照レート）で換算。円建て資産は為替変動も損益に含まれます。' : ''}</p>`;
+  }
+  /** ファンド出資（非上場）のカード。上の評価額合計・IRR・構成には含めない別枠 */
+  function pfCard(c) {
+    const funds = pfList();
+    if (!funds.length) return '';
+    const t = L.pfTotal(c, funds, S.data.pfTx);
+    const rows = funds.map((f) => ({ f, s: L.pfSummary(c, f, pfTxOf(f.id)) })).sort((x, y) => (y.s.nav || 0) - (x.s.nav || 0));
+    return `<div class="card">
+        <div class="row" style="margin-bottom:6px"><h2 style="margin:0">ファンド出資（非上場）</h2><span class="tiny">上の評価額合計には含めません</span></div>
+        <div class="hero-label">評価額（NAV）合計${S.cur === 'USD' ? '・米ドル換算' : ''}</div>
+        <div class="hero-value num" style="font-size:28px">${money(t.missing ? null : t.nav)}</div>
+        <div class="num ${cls(t.pnl)}" style="font-weight:600">${sMoney(t.pnl)}（${sPct(t.pct)}）<span class="muted small" style="font-weight:400"> 損益（評価額＋分配−払込）</span></div>
+        <div class="kpis">
+          <div class="kpi"><div class="k">IRR（年率）</div><div class="v num ${cls(t.irr)}">${sPct(t.irr)}</div></div>
+          <div class="kpi"><div class="k">TVPI</div><div class="v num">${mult(t.tvpi)}</div><div class="s muted num">DPI ${mult(t.dpi)}</div></div>
+          <div class="kpi"><div class="k">未払込コミットメント</div><div class="v num">${money(t.unfunded)}</div></div>
+        </div>
+        <div class="tiny num" style="margin:10px 0 4px">払込累計 ${money(t.called)}・分配累計 ${money(t.distributed)}</div>
+        ${rows.map((x) => `<a class="hold" href="#/pf/${encodeURIComponent(x.f.id)}">
+          <div><div class="name">${esc(x.f.name)}</div><div><span class="tag">${CUR_LABEL[L.pfCur(x.f)]}</span>${x.s.count ? '' : '<span class="tag">未入力</span>'}</div></div>
+          <div class="r num"><div class="val">${money(x.s.missing ? null : x.s.nav)}</div>
+            <div class="small ${cls(x.s.pnl)}">${x.s.missing ? '為替なし' : sMoney(x.s.pnl) + '（' + sPct(x.s.pct) + '）'}</div>
+            <div class="tiny">IRR ${sPct(x.s.irr)}・TVPI ${mult(x.s.tvpi)}</div></div></a>`).join('')}
+        <a class="btn sec" style="margin-top:14px" href="#/pfnew">ファンドを追加</a>
+      </div>`;
   }
   function cutRange(dates) {
     const days = (RANGES.find((r) => r[0] === S.range) || [0, 0])[1];
@@ -390,6 +440,154 @@
     });
   }
 
+  // ---------- 画面: ファンド出資（非上場）の詳細 ----------
+  function viewPf(id) {
+    const f = S.data.pfunds[id];
+    if (!f) return `<a class="link back" href="#/">‹ 戻る</a><div class="card">このファンドは登録されていません。</div>`;
+    const c = ctx(), fc = L.pfCur(f), txs = pfTxOf(id);
+    const s = L.pfSummary(c, f, txs), n = L.pfSummary(c, f, txs, fc); // 表示通貨／ファンド通貨
+    const other = s.cur !== fc;
+    const list = txs.map((t, i) => [t, i]).sort((x, y) => (x[0].date < y[0].date ? 1 : x[0].date > y[0].date ? -1 : y[1] - x[1])).map((x) => x[0]);
+    const navNote = !txs.length ? '' : s.navDate ? (s.navEst ? `${esc(s.navDate)} のNAVに、その後の払込・分配を加減（推定）` : `${esc(s.navDate)} 時点のNAV`) : 'NAV未入力のため 払込−分配 で表示（推定）';
+    const txHtml = list.map((t) => `<div class="entry"><div><b>${PF_KIND[t.kind]}</b> <span class="small num muted">${esc(t.date)}</span></div>
+        <div class="small num">${cMoney(fc, t.amount)}${fc === 'USD' && t.kind !== 'nav' ? '・為替 ' + (t.fx != null ? num(t.fx, 2) : '当日（自動）') : ''}</div>
+        <div class="acts"><a class="link" href="#/pftxedit/${t.id}">編集</a><button class="link danger" data-pfdel="${t.id}">削除</button></div></div>`).join('');
+    return `
+      <a class="link back" href="#/">‹ ダッシュボード</a>
+      <h1 style="margin-bottom:2px">${esc(f.name)}</h1>
+      <div class="tiny" style="margin-bottom:12px">非上場ファンドへの出資・${CUR_LABEL[fc]}・評価額は手入力のNAV（ダッシュボードの評価額合計には含めません）</div>
+      ${s.missing ? '<div class="banner">為替レートがない日付の入力があり、換算できません。該当の払込・分配に為替を手入力するか、「更新」で為替を取得してください。</div>' : ''}
+      <div class="card">
+        <div class="row"><span class="hero-label">評価額（自分の持分）${other ? (s.cur === 'USD' ? '・米ドル換算' : '・円換算') : ''}</span></div>
+        <div class="hero-value num" style="font-size:28px">${money(s.missing ? null : s.nav)}</div>
+        <div class="num ${cls(s.pnl)}" style="font-weight:600">${sMoney(s.pnl)}（${sPct(s.pct)}）<span class="muted small" style="font-weight:400"> 損益（評価額＋分配−払込）</span></div>
+        <div class="tiny" style="margin-top:4px">${navNote}</div>
+        <div class="kpis">
+          <div class="kpi"><div class="k">IRR（年率）</div><div class="v num ${cls(s.irr)}">${sPct(s.irr)}</div></div>
+          <div class="kpi"><div class="k">TVPI</div><div class="v num">${mult(s.tvpi)}</div></div>
+          <div class="kpi"><div class="k">DPI</div><div class="v num">${mult(s.dpi)}</div><div class="s muted num">RVPI ${mult(s.rvpi)}</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>評価額と払込累計の推移</h2>
+        <div class="legend"><span><i style="border-color:var(--s1)"></i>評価額</span><span><i class="dash" style="border-color:var(--ref)"></i>払込累計</span><span><i style="border-color:var(--s3)"></i>分配累計</span></div>
+        <div id="chart-pf" data-id="${esc(id)}"></div>
+      </div>
+      <div class="card"><div class="stats num">
+        <div><div class="k">払込累計</div><div class="v">${money(s.called)}</div>${s.calledPct != null ? `<div class="small muted">コミットメントの ${(s.calledPct * 100).toFixed(1)}%</div>` : ''}</div>
+        <div><div class="k">分配累計</div><div class="v">${money(s.distributed)}</div></div>
+        <div><div class="k">コミットメント（出資約束額）</div><div class="v">${money(s.commitment)}</div></div>
+        <div><div class="k">未払込コミットメント</div><div class="v">${money(s.unfunded)}</div></div>
+      </div>${other ? `<p class="tiny" style="margin:10px 0 0">コミットメント・未払込は直近の為替で換算。払込・分配は各日の為替（手入力があればその値）で換算。</p>` : ''}</div>
+      ${other ? `<div class="card"><h2>ファンド通貨建て（${fc === 'USD' ? '米ドル' : '円'}）</h2><div class="stats num">
+        <div><div class="k">評価額</div><div class="v">${cMoney(fc, n.nav)}</div></div>
+        <div><div class="k">IRR（年率）</div><div class="v ${cls(n.irr)}">${sPct(n.irr)}</div></div>
+        <div><div class="k">TVPI</div><div class="v">${mult(n.tvpi)}</div><div class="small muted">DPI ${mult(n.dpi)}</div></div>
+        <div><div class="k">払込累計／未払込</div><div class="v">${cMoney(fc, n.called)}</div><div class="small muted">未払込 ${cMoney(fc, n.unfunded)}</div></div>
+      </div></div>` : ''}
+      <div class="card"><h2>記録する</h2>
+        <a class="btn sec" href="#/pftx/${encodeURIComponent(id)}/nav">NAV（評価額）を更新</a>
+        <a class="btn sec" href="#/pftx/${encodeURIComponent(id)}/call">払込（キャピタルコール）を記録</a>
+        <a class="btn sec" href="#/pftx/${encodeURIComponent(id)}/dist">分配を記録</a>
+      </div>
+      <div class="card"><h2>入力内容</h2>${txHtml || '<p class="muted small" style="margin:0">まだ入力がありません。最初の払込を記録してください。</p>'}
+        <div class="acts" style="display:flex;gap:14px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)"><a class="link" href="#/pfedit/${encodeURIComponent(id)}">ファンド情報を編集</a><button class="link danger" data-pffunddel="${esc(id)}">このファンドを削除</button></div>
+      </div>
+      <p class="tiny" style="text-align:center">TVPI＝（評価額＋分配累計）÷払込累計、DPI＝分配累計÷払込累計、RVPI＝評価額÷払込累計。IRRは払込を出金、分配と現在の評価額を入金とみなした年率（初回払込から30日未満は非表示）。評価額はNAV報告の間、直近NAVにその後の払込・分配を加減した推定値。</p>`;
+  }
+  function drawPf() {
+    const host = $('#chart-pf'); if (!host) return;
+    const f = S.data.pfunds[host.dataset.id]; if (!f) return;
+    const se = L.pfSeries(ctx(), f, pfTxOf(f.id));
+    Chart.lineChart(host, {
+      label: f.name + ' の評価額と払込累計の推移', dates: se.map((p) => p.date), fmtAxis: axisMoney, fmtTip: money, zeroBase: true,
+      series: [{ name: '評価額', color: 'var(--s1)', values: se.map((p) => p.nav), area: true },
+        { name: '払込累計', color: 'var(--ref)', values: se.map((p) => p.called), dash: true },
+        { name: '分配累計', color: 'var(--s3)', values: se.map((p) => p.distributed) }],
+    });
+  }
+  /** ファンド出資の入力フォーム（pf='fund'：ファンド情報／pf='tx'：払込・分配・NAV） */
+  function newPfForm(r) {
+    const s = (v) => (v == null ? '' : String(v));
+    if (r.name === 'pfnew') return { pf: 'fund', id: null, name: '', pcur: 'JPY', commitment: '' };
+    if (r.name === 'pfedit') { const f = S.data.pfunds[r.arg]; return f ? { pf: 'fund', id: f.id, name: f.name, pcur: L.pfCur(f), commitment: s(f.commitment) } : null; }
+    if (r.name === 'pftxedit') {
+      const t = S.data.pfTx.find((x) => x.id === r.arg);
+      return t && S.data.pfunds[t.fund] ? { pf: 'tx', id: t.id, fund: t.fund, pkind: t.kind, date: t.date, amount: s(t.amount), fx: s(t.fx) } : null;
+    }
+    if (!S.data.pfunds[r.arg] || !PF_KIND[r.arg2]) return null;
+    return { pf: 'tx', id: null, fund: r.arg, pkind: r.arg2, date: L.localToday(), amount: '', fx: '' };
+  }
+  function viewPfForm() {
+    const f = S.form;
+    const seg = (name, opts) => `<div class="seg">${opts.map((o) => `<button type="button" data-seg="${name}" data-val="${o[0]}" aria-pressed="${f[name] === o[0]}">${o[1]}</button>`).join('')}</div>`;
+    const inp = (name, label, attrs, hint) => `<label class="f"><span>${label}</span><input data-f="${name}" value="${esc(f[name])}" ${attrs || 'type="text" inputmode="decimal"'}>${hint ? `<span class="hint">${hint}</span>` : ''}</label>`;
+    if (f.pf === 'fund') {
+      const locked = f.id && pfTxOf(f.id).length > 0;
+      const unit = f.pcur === 'USD' ? '米ドル' : '円';
+      return `
+      <a class="link back" href="${f.id ? '#/pf/' + encodeURIComponent(f.id) : '#/add'}">‹ 戻る</a>
+      <h1>${f.id ? 'ファンド情報の編集' : 'ファンド出資の登録'}</h1>
+      <div class="card">
+        ${inp('name', 'ファンド名', 'type="text" autocomplete="off" placeholder="例: ○○1号投資事業有限責任組合"', 'この端末内（と暗号化バックアップ）にのみ保存します。')}
+        <div class="flabel">ファンドの通貨</div>
+        ${locked ? `<div class="picked">${CUR_LABEL[f.pcur]}<div class="tiny">入力済みの払込・分配・NAVがあるため変更できません。</div></div>` : seg('pcur', [['JPY', '円建て'], ['USD', '米ドル建て']])}
+        ${inp('commitment', `コミットメント（出資約束額・${unit}・任意）`, null, '入力すると未払込コミットメント（今後の払込見込み）を表示します。')}
+        <button class="btn" data-act="pf-save">${f.id ? '変更を保存' : '登録'}</button>
+      </div>
+      ${f.id ? '' : '<p class="tiny">非上場ファンド（PE・VC等）への出資を記録します。時価は自動取得できないため、運用報告書のNAV（自分の持分の評価額）を手入力します。登録後、払込・分配・NAVを記録してください。</p>'}`;
+    }
+    const fund = S.data.pfunds[f.fund], fc = L.pfCur(fund), unit = fc === 'USD' ? '米ドル' : '円';
+    const st = L.pfState(pfTxOf(f.fund).filter((t) => t.id !== f.id), L.localToday());
+    const amountLabel = { call: `払込額（${unit}）`, dist: `分配額（${unit}）`, nav: `評価額・自分の持分のNAV（${unit}）` }[f.pkind];
+    const amountHint = {
+      call: 'キャピタルコールで実際に払い込んだ額（管理報酬・設立費用の払込も含める）。' + (fund.commitment != null ? `未払込の残り: ${cMoney(fc, Math.max(0, fund.commitment - st.called))}` : ''),
+      dist: '受け取った分配額（元本の返還と利益の分配の合計・源泉税控除前後はどちらかに統一）。',
+      nav: '運用報告書の基準日時点の、自分の持分の評価額。基準日までの払込・分配は反映済みの数字を入れます。' }[f.pkind];
+    return `
+      <a class="link back" href="#/pf/${encodeURIComponent(f.fund)}">‹ 戻る</a>
+      <h1>${f.id ? PF_KIND[f.pkind] + 'の編集' : { call: '払込の記録', dist: '分配の記録', nav: 'NAV（評価額）の更新' }[f.pkind]}</h1>
+      <div class="card">
+        <div class="picked"><div style="font-weight:600">${esc(fund.name)}</div><div class="tiny">${CUR_LABEL[fc]}</div></div>
+        ${f.id ? '' : seg('pkind', [['nav', 'NAV'], ['call', '払込'], ['dist', '分配']])}
+        ${inp('date', f.pkind === 'nav' ? '基準日' : f.pkind === 'call' ? '払込日' : '分配日', 'type="date"')}
+        ${inp('amount', amountLabel, null, amountHint)}
+        ${fc === 'USD' && f.pkind !== 'nav' ? inp('fx', '為替（円/ドル・任意）', null, '実際の送金・着金レートを入れると円換算が正確です。空欄ならその日の参照レートを自動適用します。') : ''}
+        <button class="btn" data-act="pf-save">${f.id ? '変更を保存' : '記録'}</button>
+      </div>`;
+  }
+  function savePfForm() {
+    readForm();
+    const f = S.form;
+    if (f.pf === 'fund') {
+      const name = (f.name || '').trim();
+      if (!name) return toast('ファンド名を入力してください');
+      const cm = parseNum(f.commitment);
+      if (Number.isNaN(cm) || (cm != null && cm <= 0)) return toast('コミットメントを正しく入力してください（未定なら空欄）');
+      const id = f.id || 'pf' + newId();
+      const old = S.data.pfunds[id];
+      S.data.pfunds[id] = { id, name, cur: old && pfTxOf(id).length ? L.pfCur(old) : f.pcur === 'USD' ? 'USD' : 'JPY', commitment: cm };
+      saveData(); S.form = null;
+      toast(f.id ? '変更を保存しました' : '登録しました。払込・NAVを記録してください', 3500);
+      location.hash = '#/pf/' + encodeURIComponent(id);
+      return;
+    }
+    const fund = S.data.pfunds[f.fund];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || f.date > L.localToday()) return toast('日付を正しく入力してください（未来日は不可）');
+    const amount = parseNum(f.amount);
+    if (amount == null || Number.isNaN(amount) || amount < 0 || (amount === 0 && f.pkind !== 'nav')) return toast('金額を正しく入力してください');
+    let fx = null;
+    if (L.pfCur(fund) === 'USD' && f.pkind !== 'nav') {
+      fx = parseNum(f.fx);
+      if (Number.isNaN(fx) || (fx != null && fx <= 0)) return toast('為替を正しく入力してください（空欄なら自動）');
+    }
+    const t = { id: f.id || newId(), fund: f.fund, kind: f.pkind, date: f.date, amount, fx };
+    if (f.id) S.data.pfTx = S.data.pfTx.map((x) => (x.id === f.id ? t : x)); else S.data.pfTx.push(t);
+    saveData(); S.form = null;
+    toast(f.id ? '変更を保存しました' : '記録しました');
+    location.hash = '#/pf/' + encodeURIComponent(f.fund);
+  }
+
   // ---------- 画面: 入力 ----------
   function newForm(sym, entry, sell) {
     const a = sym ? S.data.assets[sym] : null;
@@ -476,7 +674,11 @@
         ${f.id ? '' : seg('kind', [['plan', '毎月積立'], ['lot', 'スポット購入'], ['sell', '売却']])}
         ${f.kind === 'plan' ? planUi : f.kind === 'sell' ? sellUi : lotUi}
         <button class="btn" data-act="save">${f.id ? '変更を保存' : '登録'}</button>
-      </div>`;
+      </div>
+      ${f.id || f.asset ? '' : `<div class="card"><h2>ファンド出資（非上場）</h2>
+        <p class="muted small" style="margin-top:0">PE・VC等の非上場ファンドへの出資。払込・分配・NAVを記録し、IRR・TVPI・未払込コミットメントを表示します。</p>
+        ${pfList().map((p) => `<a class="hold" href="#/pf/${encodeURIComponent(p.id)}"><div><div class="name">${esc(p.name)}</div></div><div class="r"><span class="link">記録する ›</span></div></a>`).join('')}
+        <a class="btn sec" style="margin-top:14px" href="#/pfnew">ファンドを追加</a></div>`}`;
   }
   function searchFunds(q) {
     const box = $('#fund-r'); if (!box) return;
@@ -578,7 +780,7 @@
         <button class="btn sec" data-act="export">ファイルに書き出す（JSON）</button>
         <button class="btn sec" data-act="import">ファイルから読み込む</button>
         <input type="file" id="import-file" accept="application/json,.json" hidden>
-        <p class="tiny" style="margin-bottom:0">入力データはこの端末内（とパスフレーズ設定時の暗号化バックアップ）にのみ保存されます。入力 ${S.data.entries.length} 件。</p>
+        <p class="tiny" style="margin-bottom:0">入力データはこの端末内（とパスフレーズ設定時の暗号化バックアップ）にのみ保存されます。ファンド出資のファンド名・金額も同じ扱いで、銘柄一覧（時価の取得用）には載せません。入力 ${S.data.entries.length} 件・ファンド出資 ${S.data.pfTx.length} 件。</p>
       </div>
       <div class="card"><h2>価格の取得状況</h2>
         ${st ? `<p class="tiny" style="margin-top:0">最終取得 ${esc(new Date(st.updated).toLocaleString('ja-JP'))}${st.index_error ? '・投信一覧の更新失敗: ' + esc(st.index_error) : ''}</p><table class="st">${rows}</table>` : '<p class="muted small" style="margin:0">未取得です。</p>'}
@@ -609,8 +811,8 @@
       try {
         const d = JSON.parse(r.result);
         if (!d || !Array.isArray(d.entries) || !d.assets) throw new Error('形式が違います');
-        if (S.data.entries.length && !confirm(`現在の入力 ${S.data.entries.length} 件を、ファイルの ${d.entries.length} 件で置き換えます。よろしいですか？`)) return;
-        S.data = d; saveData(); toast('読み込みました'); refresh(false); render();
+        if (dataCount() && !confirm(`現在の入力（銘柄 ${S.data.entries.length} 件・ファンド出資 ${S.data.pfTx.length} 件）を、ファイルの内容（銘柄 ${d.entries.length} 件・ファンド出資 ${(d.pfTx || []).length} 件）で置き換えます。よろしいですか？`)) return;
+        S.data = norm(d); saveData(); toast('読み込みました'); refresh(false); render();
       } catch (e) { toast('読み込めません: ' + e.message, 5000); }
     };
     r.readAsText(file);
@@ -619,14 +821,23 @@
   // ---------- ルーティング・イベント ----------
   function route() {
     const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
-    return { name: parts[0] || 'home', arg: parts[1] };
+    return { name: parts[0] || 'home', arg: parts[1], arg2: parts[2] };
   }
   let formKey = null;
   function render() {
     const r = route(), app = $('#app');
     let html, tab = 'home';
     if (r.name === 'h') html = viewHolding(r.arg);
-    else if (r.name === 'add' || r.name === 'edit' || r.name === 'sell') {
+    else if (r.name === 'pf') html = viewPf(r.arg);
+    else if (['pfnew', 'pfedit', 'pftx', 'pftxedit'].includes(r.name)) {
+      tab = 'add';
+      const key = [r.name, r.arg || '', r.arg2 || ''].join('/');
+      if (!S.form || formKey !== key) {
+        S.form = newPfForm(r); formKey = key;
+        if (!S.form) { formKey = null; location.hash = '#/'; return; }
+      }
+      html = viewPfForm();
+    } else if (r.name === 'add' || r.name === 'edit' || r.name === 'sell') {
       tab = 'add';
       const key = r.name + '/' + (r.arg || '');
       if (!S.form || formKey !== key) {
@@ -640,7 +851,7 @@
     if (tab !== 'add') { S.form = null; formKey = null; }
     app.innerHTML = html;
     document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
-    drawHome(); drawHolding();
+    drawHome(); drawHolding(); drawPf();
   }
   document.addEventListener('click', async (ev) => {
     const t = ev.target.closest('button, a'); if (!t) return;
@@ -671,7 +882,17 @@
           saveData(); toast('削除しました');
           if (!S.data.entries.some((x) => x.symbol === e.symbol)) location.hash = '#/'; else render();
         }
-      } else if (d.act === 'refresh') await fetchNow();
+      } else if (d.pfdel) {
+        const t = S.data.pfTx.find((x) => x.id === d.pfdel);
+        if (t && confirm(`この${PF_KIND[t.kind]}の入力（${t.date}）を削除しますか？`)) { S.data.pfTx = S.data.pfTx.filter((x) => x.id !== t.id); saveData(); toast('削除しました'); render(); }
+      } else if (d.pffunddel) {
+        const p = S.data.pfunds[d.pffunddel];
+        if (p && confirm(`「${p.name}」と、その入力 ${pfTxOf(p.id).length} 件をすべて削除しますか？`)) {
+          delete S.data.pfunds[p.id]; S.data.pfTx = S.data.pfTx.filter((x) => x.fund !== p.id);
+          saveData(); toast('削除しました'); location.hash = '#/';
+        }
+      } else if (d.act === 'pf-save') savePfForm();
+      else if (d.act === 'refresh') await fetchNow();
       else if (d.act === 'sell-all') { readForm(); S.form.qty = String(+(+d.val).toFixed(8)); render(); }
       else if (d.act === 'unpick') { readForm(); S.form.asset = null; render(); }
       else if (d.act === 'save') saveForm();
@@ -679,7 +900,7 @@
       else if (d.act === 'backup') { if (!Sync.configured()) toast('先にGitHub接続を保存してください'); else await backupNow(false); }
       else if (d.act === 'restore') {
         if (!Sync.configured() || !S.settings.pass) toast('GitHub接続とパスフレーズを先に保存してください');
-        else if (!S.data.entries.length || confirm('この端末のデータをクラウドのバックアップで置き換えます。よろしいですか？')) { if (await restoreCloud(false)) { toast('復元しました'); refresh(false); render(); } }
+        else if (!dataCount() || confirm('この端末のデータをクラウドのバックアップで置き換えます。よろしいですか？')) { if (await restoreCloud(false)) { toast('復元しました'); refresh(false); render(); } }
       } else if (d.act === 'export') exportFile();
       else if (d.act === 'import') $('#import-file').click();
     } catch (e) { toast(e.message, 6000); }
@@ -690,7 +911,7 @@
     else if (ev.target.dataset.rerender) { readForm(); render(); }
   });
   window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
-  let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { drawHome(); drawHolding(); }, 150); });
+  let rz; window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { drawHome(); drawHolding(); drawPf(); }, 150); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.status && Date.now() - (S.lastRefresh || 0) > 15 * 60000) { S.lastRefresh = Date.now(); refresh(false); } });
 
   // ---------- 起動 ----------

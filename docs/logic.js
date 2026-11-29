@@ -272,6 +272,112 @@
     return out;
   }
 
+  // ---------- 非上場ファンドへの出資（時価の自動取得なし・評価額は手入力のNAV） ----------
+  // fund = { id, name, cur: 'JPY'|'USD', commitment(ファンド通貨・任意) }
+  // tx   = { id, fund, kind: 'call'(払込) | 'dist'(分配) | 'nav'(評価額の報告), date, amount(ファンド通貨), fx(円/ドル・任意) }
+  const pfCur = (fund) => (fund.cur === 'USD' ? 'USD' : 'JPY');
+  /** ファンド通貨の金額を cur('JPY'|'USD') へ換算。為替がなければ null（黙って0にしない） */
+  function pfConv(ctx, fund, amount, date, fxOverride, cur) {
+    if (cur === pfCur(fund)) return amount;
+    const f = fxOverride != null ? fxOverride : closeOn(ctx.fx, date);
+    if (f == null) return null;
+    return pfCur(fund) === 'USD' ? amount * f : amount / f;
+  }
+  // 日付順。同日はNAVを最後に置く（NAVは基準日当日の払込・分配を反映済みとみなす）
+  const pfSort = (txs) => txs.map((t, i) => [t, i]).sort((x, y) =>
+    (x[0].date < y[0].date ? -1 : x[0].date > y[0].date ? 1 : (x[0].kind === 'nav' ? 1 : 0) - (y[0].kind === 'nav' ? 1 : 0) || x[1] - y[1])).map((x) => x[0]);
+  /**
+   * date 時点の状態（ファンド通貨建て）。
+   * 評価額 = 直近のNAV報告 ＋ その後の払込 − その後の分配（NAV報告がなければ 払込−分配）。0未満にはしない。
+   */
+  function pfState(txs, date) {
+    let called = 0, distributed = 0, nav = null, navDate = null, after = 0, moved = false;
+    for (const t of pfSort(txs)) {
+      if (t.date > date) break;
+      if (t.kind === 'nav') { nav = t.amount; navDate = t.date; after = 0; moved = false; continue; }
+      if (t.kind === 'call') { called += t.amount; after += t.amount; } else { distributed += t.amount; after -= t.amount; }
+      moved = true;
+    }
+    return { called, distributed, navDate, value: Math.max(0, (nav == null ? 0 : nav) + after), est: nav == null || moved };
+  }
+  /** 1ファンドの成績。cur 省略時は表示通貨（ctx.cur）。IRRは払込を出金、分配と現在の評価額を入金とみなす */
+  function pfSummary(ctx, fund, txs, cur, minIrrDays) {
+    cur = cur || (ctx.cur === 'USD' ? 'USD' : 'JPY');
+    const st = pfState(txs, ctx.today);
+    let called = 0, distributed = 0, missing = false, first = null;
+    const flows = [];
+    for (const t of txs) {
+      if (t.kind === 'nav' || t.date > ctx.today) continue;
+      const v = pfConv(ctx, fund, t.amount, t.date, t.fx, cur);
+      if (v == null) { missing = true; continue; }
+      if (t.kind === 'call') { called += v; flows.push({ date: t.date, amount: -v }); }
+      else { distributed += v; flows.push({ date: t.date, amount: v }); }
+      if (!first || t.date < first) first = t.date;
+    }
+    const nav = pfConv(ctx, fund, st.value, ctx.today, null, cur);
+    if (nav == null) missing = true;
+    const hasC = fund.commitment != null;
+    const ok = !missing && called > 0;
+    const days = first ? (toMs(ctx.today) - toMs(first)) / DAY : 0;
+    return {
+      cur, nav, navDate: st.navDate, navEst: st.est, called, distributed, missing, first, days, flows,
+      commitment: hasC ? pfConv(ctx, fund, fund.commitment, ctx.today, null, cur) : null,
+      unfunded: hasC ? pfConv(ctx, fund, Math.max(0, fund.commitment - st.called), ctx.today, null, cur) : null,
+      calledPct: hasC && fund.commitment > 0 ? st.called / fund.commitment : null,
+      pnl: ok ? nav + distributed - called : null, pct: ok ? (nav + distributed - called) / called : null,
+      tvpi: ok ? (nav + distributed) / called : null, dpi: ok ? distributed / called : null, rvpi: ok ? nav / called : null,
+      irr: ok && days >= (minIrrDays == null ? 30 : minIrrDays) ? xirr(flows.concat([{ date: ctx.today, amount: nav }])) : null,
+      count: txs.length,
+    };
+  }
+  /** 全ファンドの合算（表示通貨）。IRRは全ファンドの資金の出入りを合算した年率 */
+  function pfTotal(ctx, funds, txs, minIrrDays) {
+    const t = { nav: 0, called: 0, distributed: 0, unfunded: 0, missing: false, n: funds.length, first: null };
+    let flows = [];
+    for (const f of funds) {
+      const s = pfSummary(ctx, f, txs.filter((x) => x.fund === f.id));
+      if (s.missing) t.missing = true;
+      t.nav += s.nav || 0; t.called += s.called; t.distributed += s.distributed; t.unfunded += s.unfunded || 0;
+      flows = flows.concat(s.flows);
+      if (s.first && (!t.first || s.first < t.first)) t.first = s.first;
+    }
+    const ok = !t.missing && t.called > 0;
+    const days = t.first ? (toMs(ctx.today) - toMs(t.first)) / DAY : 0;
+    t.pnl = ok ? t.nav + t.distributed - t.called : null;
+    t.pct = ok ? t.pnl / t.called : null;
+    t.tvpi = ok ? (t.nav + t.distributed) / t.called : null;
+    t.dpi = ok ? t.distributed / t.called : null;
+    t.irr = ok && days >= (minIrrDays == null ? 30 : minIrrDays) ? xirr(flows.concat([{ date: ctx.today, amount: t.nav }])) : null;
+    return t;
+  }
+  /** 1ファンドの推移（初回入力日・各月末・今日）。[{date, nav, called, distributed}]。換算不能は null */
+  function pfSeries(ctx, fund, txs, cur) {
+    cur = cur || (ctx.cur === 'USD' ? 'USD' : 'JPY');
+    const sorted = pfSort(txs.filter((t) => t.date <= ctx.today));
+    if (!sorted.length) return [];
+    const dates = [sorted[0].date];
+    let y = +sorted[0].date.slice(0, 4), m = +sorted[0].date.slice(5, 7);
+    for (let guard = 0; guard < 1200; guard++) {
+      const d = y + '-' + pad(m) + '-' + pad(new Date(Date.UTC(y, m, 0)).getUTCDate());
+      if (d >= ctx.today) break;
+      if (d > dates[dates.length - 1]) dates.push(d);
+      if (++m > 12) { m = 1; y++; }
+    }
+    if (ctx.today > dates[dates.length - 1]) dates.push(ctx.today);
+    return dates.map((d) => {
+      let called = 0, distributed = 0;
+      for (const t of sorted) {
+        if (t.date > d) break;
+        if (t.kind === 'nav') continue;
+        const v = pfConv(ctx, fund, t.amount, t.date, t.fx, cur);
+        if (v == null) { called = distributed = null; break; }
+        if (t.kind === 'call') called += v; else distributed += v;
+      }
+      return { date: d, nav: pfConv(ctx, fund, pfState(sorted, d).value, d, null, cur), called, distributed };
+    });
+  }
+
   return { PER, isUsd, unitIn, toMs, fromMs, addDays, localToday, idxOnOrBefore, idxOnOrAfter, closeOn, unitJpy,
-    expandLot, expandPlan, expandSell, applySells, expandAll, live, xirr, summarize, series };
+    expandLot, expandPlan, expandSell, applySells, expandAll, live, xirr, summarize, series,
+    pfCur, pfConv, pfState, pfSummary, pfTotal, pfSeries };
 });

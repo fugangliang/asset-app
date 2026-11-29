@@ -217,3 +217,91 @@ test('売却: 積立の一部売却', () => {
   const s = L.summarize(ctx, assets, ev, 0);
   near(s.units, 50000); near(s.cost, 50000); near(s.realized, 0); near(s.value, 50000);
 });
+
+// ---------- 非上場ファンド出資 ----------
+const pfCtx = (today, fx, cur) => ({ prices: {}, fx: fx || [], today, cur: cur || 'JPY' });
+test('ファンド出資: 払込・分配・NAVから TVPI/DPI/RVPI・未払込・IRR', () => {
+  const fund = { id: 'p', cur: 'JPY', commitment: 1000 };
+  const txs = [
+    { fund: 'p', kind: 'call', date: '2024-01-01', amount: 400 },
+    { fund: 'p', kind: 'dist', date: '2025-01-01', amount: 100 },
+    { fund: 'p', kind: 'nav', date: '2025-12-31', amount: 500 }];
+  const s = L.pfSummary(pfCtx('2026-01-01'), fund, txs);
+  near(s.called, 400); near(s.distributed, 100); near(s.nav, 500); near(s.unfunded, 600); near(s.calledPct, 0.4);
+  near(s.tvpi, 1.5); near(s.dpi, 0.25); near(s.rvpi, 1.25); near(s.pnl, 200); near(s.pct, 0.5);
+  assert.equal(s.navEst, false); assert.equal(s.navDate, '2025-12-31');
+  near(s.irr, L.xirr([{ date: '2024-01-01', amount: -400 }, { date: '2025-01-01', amount: 100 }, { date: '2026-01-01', amount: 500 }]), 1e-9);
+});
+test('ファンド出資: 1年で1.1倍ならIRRは年率10%', () => {
+  const s = L.pfSummary(pfCtx('2026-01-01'), { id: 'p', cur: 'JPY', commitment: null },
+    [{ fund: 'p', kind: 'call', date: '2025-01-01', amount: 100 }, { fund: 'p', kind: 'nav', date: '2026-01-01', amount: 110 }]);
+  near(s.irr, 0.10, 1e-6); assert.equal(s.unfunded, null); assert.equal(s.commitment, null);
+});
+test('ファンド出資: NAV報告後の払込・分配は評価額に加減（推定）、NAVなしは払込−分配', () => {
+  const fund = { id: 'p', cur: 'JPY', commitment: 1000 };
+  const base = [{ fund: 'p', kind: 'call', date: '2024-01-01', amount: 400 }];
+  let s = L.pfSummary(pfCtx('2024-06-01'), fund, base);
+  near(s.nav, 400); assert.equal(s.navEst, true); near(s.tvpi, 1);
+  const txs = base.concat([
+    { fund: 'p', kind: 'nav', date: '2024-12-31', amount: 450 },
+    { fund: 'p', kind: 'call', date: '2025-02-01', amount: 200 },
+    { fund: 'p', kind: 'dist', date: '2025-03-01', amount: 50 }]);
+  s = L.pfSummary(pfCtx('2025-06-01'), fund, txs);
+  near(s.nav, 600); assert.equal(s.navEst, true); near(s.called, 600); near(s.unfunded, 400);
+});
+test('ファンド出資: 同日の払込はNAVに反映済みとして二重に足さない（入力順に依らない）', () => {
+  const fund = { id: 'p', cur: 'JPY' };
+  const txs = [{ fund: 'p', kind: 'nav', date: '2025-03-31', amount: 300 }, { fund: 'p', kind: 'call', date: '2025-03-31', amount: 100 },
+    { fund: 'p', kind: 'call', date: '2024-03-31', amount: 200 }];
+  const st = L.pfState(txs, '2025-12-31');
+  near(st.value, 300); near(st.called, 300); assert.equal(st.est, false);
+});
+test('ファンド出資: 分配が評価額を上回っても評価額は0未満にしない', () => {
+  const st = L.pfState([{ kind: 'call', date: '2024-01-01', amount: 100 }, { kind: 'dist', date: '2025-01-01', amount: 250 }], '2025-06-01');
+  near(st.value, 0); near(st.distributed, 250);
+});
+test('ファンド出資: 米ドル建ては払込日の為替で元本、現在の為替で評価額（手入力の為替を優先）', () => {
+  const fx = [['2024-01-01', 140], ['2025-01-01', 150], ['2026-01-01', 160]];
+  const fund = { id: 'u', cur: 'USD', commitment: 1000 };
+  const txs = [
+    { fund: 'u', kind: 'call', date: '2024-01-01', amount: 100 },
+    { fund: 'u', kind: 'call', date: '2025-01-01', amount: 100, fx: 155 },
+    { fund: 'u', kind: 'nav', date: '2025-12-31', amount: 300 }];
+  const j = L.pfSummary(pfCtx('2026-01-01', fx), fund, txs);
+  near(j.called, 100 * 140 + 100 * 155); near(j.nav, 300 * 160); near(j.unfunded, 800 * 160); near(j.commitment, 1000 * 160);
+  near(j.tvpi, 48000 / 29500);
+  const u = L.pfSummary(pfCtx('2026-01-01', fx, 'USD'), fund, txs);
+  near(u.called, 200); near(u.nav, 300); near(u.tvpi, 1.5);
+  const n = L.pfSummary(pfCtx('2026-01-01', fx), fund, txs, 'USD'); // 表示通貨に依らずファンド通貨建てを指定
+  near(n.tvpi, 1.5); assert.equal(n.cur, 'USD');
+});
+test('ファンド出資: 円建てファンドのドル表示は各日の為替で換算', () => {
+  const fx = [['2025-01-01', 100], ['2026-01-01', 200]];
+  const s = L.pfSummary(pfCtx('2026-01-01', fx, 'USD'), { id: 'p', cur: 'JPY' },
+    [{ fund: 'p', kind: 'call', date: '2025-01-01', amount: 10000 }, { fund: 'p', kind: 'nav', date: '2026-01-01', amount: 10000 }]);
+  near(s.called, 100); near(s.nav, 50); near(s.tvpi, 0.5);
+});
+test('ファンド出資: 為替がない日の入力は missing（黙って0円にしない）', () => {
+  const s = L.pfSummary(pfCtx('2026-01-01', [['2025-06-01', 150]]), { id: 'u', cur: 'USD' },
+    [{ fund: 'u', kind: 'call', date: '2024-01-01', amount: 100 }]);
+  assert.equal(s.missing, true); assert.equal(s.tvpi, null); assert.equal(s.irr, null); assert.equal(s.pnl, null);
+});
+test('ファンド出資: 合算は全ファンドの資金の出入りを合わせたIRR・倍率', () => {
+  const funds = [{ id: 'a', cur: 'JPY', commitment: 500 }, { id: 'b', cur: 'JPY', commitment: null }];
+  const txs = [
+    { fund: 'a', kind: 'call', date: '2025-01-01', amount: 100 }, { fund: 'a', kind: 'nav', date: '2026-01-01', amount: 120 },
+    { fund: 'b', kind: 'call', date: '2025-01-01', amount: 100 }, { fund: 'b', kind: 'nav', date: '2026-01-01', amount: 100 }];
+  const t = L.pfTotal(pfCtx('2026-01-01'), funds, txs);
+  near(t.nav, 220); near(t.called, 200); near(t.tvpi, 1.1); near(t.irr, 0.10, 1e-6); near(t.unfunded, 400); near(t.pnl, 20);
+});
+test('ファンド出資: 推移は初回入力日・各月末・今日、最終点は pfSummary と一致', () => {
+  const fund = { id: 'p', cur: 'JPY' };
+  const txs = [{ fund: 'p', kind: 'call', date: '2025-01-15', amount: 100 }, { fund: 'p', kind: 'nav', date: '2025-02-28', amount: 130 },
+    { fund: 'p', kind: 'dist', date: '2025-03-10', amount: 30 }];
+  const c = pfCtx('2025-03-20');
+  const se = L.pfSeries(c, fund, txs);
+  assert.deepEqual(se.map((p) => p.date), ['2025-01-15', '2025-01-31', '2025-02-28', '2025-03-20']);
+  assert.deepEqual(se.map((p) => p.nav), [100, 100, 130, 100]);
+  assert.deepEqual(se.map((p) => p.distributed), [0, 0, 0, 30]);
+  near(se[3].nav, L.pfSummary(c, fund, txs).nav);
+});
