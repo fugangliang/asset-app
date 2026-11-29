@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = self.Logic, Sync = self.Sync, Chart = self.Chart;
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const K_DATA = 'asset-app:data', K_SET = 'asset-app:settings', K_PREF = 'asset-app:prefs';
   const ACCOUNTS = [
     { id: 'nisa_t', label: 'NISA つみたて投資枠' }, { id: 'nisa_g', label: 'NISA 成長投資枠' },
@@ -27,7 +27,7 @@
     data: { v: 1, assets: {}, entries: [], pfunds: {}, pfTx: [], updatedAt: null },
     settings: { owner: 'fugangliang', repo: 'asset-app-data', token: '', pass: '' },
     prices: {}, status: null, index: null,
-    range: '1Y', allocBy: 'account', cur: 'JPY', hideIdeco: false, form: null, busy: false, lastError: null,
+    range: '1Y', allocBy: 'account', cur: 'JPY', hideIdeco: false, hideFunds: false, form: null, busy: false, lastError: null,
   };
   /** 旧版のデータ（ファンド出資の欄がない）を読んでも壊れないよう補う */
   function norm(d) {
@@ -39,11 +39,11 @@
   function loadLocal() {
     try { const d = JSON.parse(localStorage.getItem(K_DATA)); if (d && d.entries) S.data = norm(d); } catch (e) { /* 初回 */ }
     try { Object.assign(S.settings, JSON.parse(localStorage.getItem(K_SET)) || {}); } catch (e) { /* 初回 */ }
-    try { const p = JSON.parse(localStorage.getItem(K_PREF)) || {}; if (p.cur === 'USD') S.cur = 'USD'; S.hideIdeco = !!p.hideIdeco; } catch (e) { /* 初回 */ }
+    try { const p = JSON.parse(localStorage.getItem(K_PREF)) || {}; if (p.cur === 'USD') S.cur = 'USD'; S.hideIdeco = !!p.hideIdeco; S.hideFunds = !!p.hideFunds; } catch (e) { /* 初回 */ }
     Sync.setConfig(S.settings);
     if (DEMO) S.data = demoData();
   }
-  const savePrefs = () => { try { localStorage.setItem(K_PREF, JSON.stringify({ cur: S.cur, hideIdeco: S.hideIdeco })); } catch (e) { /* 保存不可でも続行 */ } };
+  const savePrefs = () => { try { localStorage.setItem(K_PREF, JSON.stringify({ cur: S.cur, hideIdeco: S.hideIdeco, hideFunds: S.hideFunds })); } catch (e) { /* 保存不可でも続行 */ } };
   function saveData(opts) {
     S.data.updatedAt = new Date().toISOString();
     if (DEMO) return;
@@ -268,7 +268,8 @@
         ${pfCard(c)}`;
     }
     const tot = L.summarize(c, A, ev);
-    const pb = L.pfValueTotal(c, pfList(), S.data.pfTx.filter((x) => !isCarry(x))); // ファンド出資（出資分）は評価額（NAV）で合計に加える
+    const hasFunds = pfList().length > 0, hideF = S.hideFunds && hasFunds; // ファンド出資を集計から外す（ファンド出資カードには影響しない）
+    const pb = L.pfValueTotal(c, hideF ? [] : pfList(), S.data.pfTx.filter((x) => !isCarry(x))); // ファンド出資（出資分）は評価額（NAV）で合計に加える
     const allCost = tot.cost + pb.cost, allPnl = tot.pnl + pb.pnl, allPct = allCost > 0 ? allPnl / allCost : null;
     const syms = Array.from(new Set(ents.map((e) => e.symbol))).map((s) => ({ a: A[s], s: L.summarize(c, A, ev.filter((e) => e.symbol === s)), accs: Array.from(new Set(ents.filter((e) => e.symbol === s).map((e) => e.account))) }))
       .sort((x, y) => y.s.value - x.s.value);
@@ -292,10 +293,10 @@
       ${statusBanner(c)}
       <div class="row" style="margin-bottom:10px">
         <div class="chips"><button class="chip" data-cur="JPY" aria-pressed="${S.cur !== 'USD'}">円</button><button class="chip" data-cur="USD" aria-pressed="${S.cur === 'USD'}">ドル</button></div>
-        ${hasIdeco ? `<button class="chip" data-act="toggle-ideco" aria-pressed="${!hide}">iDeCo：${hide ? '除く' : '含む'}</button>` : ''}
+        <div class="chips">${hasFunds ? `<button class="chip" data-act="toggle-funds" aria-pressed="${!hideF}">ファンド：${hideF ? '除く' : '含む'}</button>` : ''}${hasIdeco ? `<button class="chip" data-act="toggle-ideco" aria-pressed="${!hide}">iDeCo：${hide ? '除く' : '含む'}</button>` : ''}</div>
       </div>
       <div class="card">
-        <div class="row"><span class="hero-label">評価額合計${hide ? '（iDeCo除く）' : ''}${S.cur === 'USD' ? '・米ドル換算' : ''}</span><span class="tiny">${esc(priceAsOf())}</span></div>
+        <div class="row"><span class="hero-label">評価額合計${hide || hideF ? '（' + [hide ? 'iDeCo' : '', hideF ? 'ファンド' : ''].filter(Boolean).join('・') + '除く）' : ''}${S.cur === 'USD' ? '・米ドル換算' : ''}</span><span class="tiny">${esc(priceAsOf())}</span></div>
         <div class="hero-value num">${money(tot.value + pb.value)}</div>
         ${pb.value > 0 || pb.missing ? `<div class="tiny num" style="margin-bottom:4px">うちファンド出資 ${money(pb.value)}（NAV）${pb.missing ? '・為替なしのファンドは未算入' : ''}</div>` : ''}
         <div class="num ${cls(allPnl)}" style="font-weight:600">${sMoney(allPnl)}（${sPct(allPct)}）<span class="muted small" style="font-weight:400"> 含み損益</span></div>
@@ -337,7 +338,7 @@
     const hasCarry = S.data.pfTx.some(isCarry), ct = L.pfTotal(c, funds, S.data.pfTx.filter(isCarry));
     const rows = funds.map((f) => ({ f, s: L.pfSummary(c, f, pfTxOf(f.id, 'eq')), k: L.pfSummary(c, f, pfTxOf(f.id, 'carry')) })).sort((x, y) => (y.s.nav || 0) - (x.s.nav || 0));
     return `<div class="card">
-        <div class="row" style="margin-bottom:6px"><h2 style="margin:0">ファンド出資（非上場）</h2><span class="tiny">評価額合計に算入</span></div>
+        <div class="row" style="margin-bottom:6px"><h2 style="margin:0">ファンド出資（非上場）</h2><span class="tiny">${S.hideFunds ? '評価額合計から除外中' : '評価額合計に算入'}</span></div>
         <div class="hero-label">出資分の評価額（NAV）合計${S.cur === 'USD' ? '・米ドル換算' : ''}</div>
         <div class="hero-value num" style="font-size:28px">${money(t.missing ? null : t.nav)}</div>
         <div class="num ${cls(t.pnl)}" style="font-weight:600">${sMoney(t.pnl)}（${sPct(t.pct)}）<span class="muted small" style="font-weight:400"> 損益（評価額＋分配−払込）</span></div>
@@ -897,6 +898,7 @@
       if (d.range) { S.range = d.range; render(); }
       else if (d.cur) { S.cur = d.cur; savePrefs(); render(); }
       else if (d.act === 'toggle-ideco') { S.hideIdeco = !S.hideIdeco; savePrefs(); render(); }
+      else if (d.act === 'toggle-funds') { S.hideFunds = !S.hideFunds; savePrefs(); render(); }
       else if (d.coin) { readForm(); S.form.ticker = d.coin; render(); }
       else if (d.alloc) { S.allocBy = d.alloc; render(); }
       else if (d.seg) {
@@ -960,6 +962,11 @@
     render();
     S.lastRefresh = Date.now();
     refresh(false);
-    if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+      // 新しい版に切り替わったら1回だけ読み込み直す（開き直さなくても反映）
+      const had = !!navigator.serviceWorker.controller; let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !reloaded) { reloaded = true; location.reload(); } });
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
+    }
   })();
 })();
