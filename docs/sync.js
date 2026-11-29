@@ -47,6 +47,20 @@
     }
   }
 
+  /** データrepoのワークフローを起動（時価の取得）。トークンに Actions: Read and write が必要 */
+  async function dispatch(workflow, ref) {
+    if (dev) return;
+    const res = await fetch(`${API}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, {
+      method: 'POST', headers: Object.assign(headers('application/vnd.github+json'), { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ref: ref || 'main' }),
+    });
+    if (res.status === 403 || res.status === 404) {
+      const e = new Error('時価の取得を開始できません。トークンに Actions の権限（Read and write）がありません。設定画面の案内に沿って権限を追加してください。');
+      e.code = 'no-actions'; throw e;
+    }
+    if (!res.ok) await fail(res, '時価の取得開始');
+  }
+
   // ---- IndexedDB（価格キャッシュ） ----
   let dbp = null;
   function db() {
@@ -96,5 +110,5 @@
     } catch (e) { throw new Error('復号に失敗（パスフレーズが違う可能性）'); }
   }
 
-  root.Sync = { setConfig, setDev, configured, readOnly, getJson, putText, cacheGet, cacheSet, cacheAll, encrypt, decrypt };
+  root.Sync = { setConfig, setDev, configured, readOnly, getJson, putText, dispatch, cacheGet, cacheSet, cacheAll, encrypt, decrypt };
 })(self);

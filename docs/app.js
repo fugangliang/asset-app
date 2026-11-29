@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = self.Logic, Sync = self.Sync, Chart = self.Chart;
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const K_DATA = 'asset-app:data', K_SET = 'asset-app:settings', K_PREF = 'asset-app:prefs';
   const ACCOUNTS = [
     { id: 'nisa_t', label: 'NISA つみたて投資枠' }, { id: 'nisa_g', label: 'NISA 成長投資枠' },
@@ -15,7 +15,8 @@
   const ACC = Object.fromEntries(ACCOUNTS.map((a) => [a.id, a.label]));
   const RANGES = [['1M', 31], ['3M', 92], ['6M', 183], ['1Y', 366], ['3Y', 1096], ['全期間', 0]];
   const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
-  const STALE_HOURS = 30;
+  const WORKFLOW = 'fetch.yml';      // データrepoの時価取得ワークフロー
+  const FETCH_TIMEOUT = 150000;      // 取得完了を待つ上限（通常40〜60秒）
 
   const params = new URLSearchParams(location.search);
   const DEMO = params.get('demo') === '1';
@@ -125,6 +126,31 @@
       S.lastError = e.message; toast(e.message, 5000);
     } finally { S.busy = false; render(); }
   }
+  /** 「更新」ボタン: データrepoの取得ワークフローを起動し、完了（status.json の更新）を待って読み込む。
+      定時の自動取得はしない（RF指示 2026-11-29）。 */
+  async function fetchNow() {
+    if (S.busy) return;
+    if (!Sync.configured()) return toast('設定でGitHub接続を登録してください');
+    if (DEMO || Sync.readOnly()) return refresh(true);
+    S.busy = true; S.fetching = true; S.lastError = null; render();
+    const t0 = Date.now();
+    let err = null;
+    try {
+      const before = ((await Sync.getJson('status.json')) || {}).updated || '';
+      await Sync.dispatch(WORKFLOW);
+      let fresh = false;
+      while (!fresh && Date.now() - t0 < FETCH_TIMEOUT) {
+        await new Promise((ok) => setTimeout(ok, 4000));
+        const st = await Sync.getJson('status.json').catch(() => null);
+        fresh = !!(st && st.updated && st.updated > before);
+      }
+      if (!fresh) err = '時価の取得に時間がかかっています。1分ほど待って、もう一度「更新」を押してください。';
+    } catch (e) { err = e.message; }
+    S.busy = false; S.fetching = false;
+    await refresh(false); // 取得できた分（失敗時は既存の価格）を読み込む
+    if (err) { S.lastError = err; toast(err, 6000); render(); }
+    else if (!S.lastError) toast(`最新の時価を取得しました（${Math.round((Date.now() - t0) / 1000)}秒）`);
+  }
   function desiredWatchlist() {
     return { symbols: usedSymbols().sort().map((s) => { const a = S.data.assets[s]; const o = { symbol: a.symbol, type: a.type }; if (a.isin) o.isin = a.isin; if (a.type !== 'us') o.name = a.name; return o; }) };
   }
@@ -180,12 +206,10 @@
   // ---------- 画面: ダッシュボード ----------
   function statusBanner(c) {
     const out = [];
-    if (!Sync.configured()) out.push('時価の自動取得が未設定です。<a class="link" href="#/settings">設定</a>でGitHub接続を登録してください。');
+    if (!Sync.configured()) out.push('時価の取得が未設定です。<a class="link" href="#/settings">設定</a>でGitHub接続を登録してください。');
     if (S.lastError) out.push('同期エラー: ' + esc(S.lastError));
     const st = S.status;
     if (st) {
-      const age = (Date.now() - Date.parse(st.updated)) / 36e5;
-      if (age > STALE_HOURS) out.push(`時価の取得が ${Math.floor(age)} 時間止まっています（最終取得 ${esc(st.updated.slice(0, 16).replace('T', ' '))} UTC）。`);
       const bad = usedSymbols().filter((s) => st.symbols[s] && !st.symbols[s].ok);
       if (bad.length) out.push('取得に失敗している銘柄: ' + bad.map(esc).join('、') + '（直近の取得済み価格で表示。詳細は設定）');
     }
@@ -230,7 +254,8 @@
     const color = (g, i) => (g.other ? 'var(--other)' : cssVar(SERIES[i]));
     return `
       <div class="row" style="margin-bottom:8px"><h1 style="margin:0">資産ダッシュボード</h1>
-        <button class="chip" data-act="refresh">${S.busy ? '更新中…' : '更新'}</button></div>
+        <button class="chip" data-act="refresh">${S.fetching ? '取得中…（約1分）' : S.busy ? '読込中…' : '更新'}</button></div>
+      ${S.status ? `<p class="tiny" style="margin:-4px 0 8px;text-align:right">時価の最終取得 ${esc(new Date(S.status.updated).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}（「更新」で今すぐ取得）</p>` : ''}
       ${statusBanner(c)}
       <div class="row" style="margin-bottom:10px">
         <div class="chips"><button class="chip" data-cur="JPY" aria-pressed="${S.cur !== 'USD'}">円</button><button class="chip" data-cur="USD" aria-pressed="${S.cur === 'USD'}">ドル</button></div>
@@ -409,9 +434,9 @@
     } else if (isCrypto) {
       assetUi = `<div class="flabel">銘柄（よく使うものから選ぶか、下に入力）</div>
         <div class="chips" style="margin-bottom:10px">${COINS.map((c) => `<button type="button" class="chip" data-coin="${c[0]}" aria-pressed="${(f.ticker || '').toUpperCase() === c[0]}">${c[0]}</button>`).join('')}</div>`
-        + inp('ticker', 'ティッカー', 'type="text" autocapitalize="characters" autocomplete="off" placeholder="例: BTC"', 'Coinbaseで米ドル建ての取扱いがある銘柄に対応。価格は登録後に自動取得します（1日3回更新）。');
+        + inp('ticker', 'ティッカー', 'type="text" autocapitalize="characters" autocomplete="off" placeholder="例: BTC"', 'Coinbaseで米ドル建ての取扱いがある銘柄に対応。価格は登録後に取得します。以降は「更新」を押した時に取得します。');
     } else {
-      assetUi = inp('ticker', 'ティッカー', 'type="text" autocapitalize="characters" autocomplete="off" placeholder="例: VOO"', '米国市場のティッカー（NYSE・NASDAQ）。価格は登録後に自動取得します。');
+      assetUi = inp('ticker', 'ティッカー', 'type="text" autocapitalize="characters" autocomplete="off" placeholder="例: VOO"', '米国市場のティッカー（NYSE・NASDAQ）。価格は登録後に取得します。以降は「更新」を押した時に取得します。');
     }
     const lotUi = isCrypto ? `
       ${inp('date', '購入日', 'type="date"')}
@@ -543,7 +568,7 @@
       <div class="card"><h2>GitHub接続（時価の取得元）</h2>
         <label class="f"><span>ユーザー名（owner）</span><input data-s="owner" type="text" value="${esc(s.owner)}" autocapitalize="off" autocomplete="off"></label>
         <label class="f"><span>データリポジトリ名</span><input data-s="repo" type="text" value="${esc(s.repo)}" autocapitalize="off" autocomplete="off"></label>
-        <label class="f"><span>アクセストークン</span><input data-s="token" type="password" value="${esc(s.token)}" autocomplete="off"><span class="hint">Fine-grained token（対象=データリポジトリのみ・Contents: Read and write）。この端末内にのみ保存します。<br><a class="link" style="font-size:12px" target="_blank" rel="noopener" href="https://github.com/settings/personal-access-tokens/new?name=asset-app-iphone&description=asset-app+price+data&expires_in=365&contents=write">GitHubでトークンを作成（入力済みの画面を開く）›</a><br>開いた画面で Repository access を「Only select repositories」→ データリポジトリ1つだけ選び、Contents が Read and write であることを確認して Generate token。</span></label>
+        <label class="f"><span>アクセストークン</span><input data-s="token" type="password" value="${esc(s.token)}" autocomplete="off"><span class="hint">Fine-grained token（対象=データリポジトリのみ・Contents と Actions: Read and write）。この端末内にのみ保存します。<br><a class="link" style="font-size:12px" target="_blank" rel="noopener" href="https://github.com/settings/personal-access-tokens/new?name=asset-app-iphone&description=asset-app+price+data&expires_in=365&contents=write&actions=write">GitHubでトークンを作成（入力済みの画面を開く）›</a><br>開いた画面で Repository access を「Only select repositories」→ データリポジトリ1つだけ選び、Contents と Actions が Read and write であることを確認して Generate token。<br>作成済みのトークンは <a class="link" style="font-size:12px" target="_blank" rel="noopener" href="https://github.com/settings/personal-access-tokens">トークン一覧</a> → 該当トークン → Permissions の編集で Actions を Read and write に変更すれば、そのまま使えます（「更新」ボタンでの時価取得に必要）。</span></label>
         <label class="f"><span>バックアップ用パスフレーズ（任意・推奨）</span><input data-s="pass" type="password" value="${esc(s.pass)}" autocomplete="off"><span class="hint">設定すると、入力データを暗号化（AES-256-GCM）してデータリポジトリへ自動バックアップします。忘れると復元できません。</span></label>
         <button class="btn" data-act="save-settings">保存して接続テスト</button>
       </div>
@@ -646,7 +671,7 @@
           saveData(); toast('削除しました');
           if (!S.data.entries.some((x) => x.symbol === e.symbol)) location.hash = '#/'; else render();
         }
-      } else if (d.act === 'refresh') { S.busy || (render(), refresh(true)); }
+      } else if (d.act === 'refresh') await fetchNow();
       else if (d.act === 'sell-all') { readForm(); S.form.qty = String(+(+d.val).toFixed(8)); render(); }
       else if (d.act === 'unpick') { readForm(); S.form.asset = null; render(); }
       else if (d.act === 'save') saveForm();
