@@ -353,6 +353,23 @@
     t.irr = ok && days >= (minIrrDays == null ? 30 : minIrrDays) ? xirr(flows.concat([{ date: ctx.today, amount: t.nav }])) : null;
     return t;
   }
+  /** 簿価（PBR1.0倍）＝ファンド通貨での払込累計−分配累計（0未満にしない）を直近為替で換算。NAVは使わない。換算不能は null */
+  function pfBook(ctx, fund, txs, cur) {
+    cur = cur || (ctx.cur === 'USD' ? 'USD' : 'JPY');
+    const st = pfState(txs.filter((t) => t.kind !== 'nav'), ctx.today);
+    return pfConv(ctx, fund, st.value, ctx.today, null, cur);
+  }
+  /** 全ファンドの簿価合計。{value, missing, items:[{fund, value}]}（換算不能のファンドは合計から外し missing=true） */
+  function pfBookTotal(ctx, funds, txs, cur) {
+    const out = { value: 0, missing: false, items: [] };
+    for (const f of funds) {
+      const v = pfBook(ctx, f, txs.filter((x) => x.fund === f.id), cur);
+      if (v == null) { out.missing = true; continue; }
+      out.value += v;
+      if (v > 0) out.items.push({ fund: f, value: v });
+    }
+    return out;
+  }
   /** 1ファンドの推移（初回入力日・各月末・今日）。[{date, nav, called, distributed}]。換算不能は null */
   function pfSeries(ctx, fund, txs, cur) {
     cur = cur || (ctx.cur === 'USD' ? 'USD' : 'JPY');
@@ -382,5 +399,5 @@
 
   return { PER, isUsd, unitIn, toMs, fromMs, addDays, localToday, idxOnOrBefore, idxOnOrAfter, closeOn, unitJpy,
     expandLot, expandPlan, expandSell, applySells, expandAll, live, xirr, summarize, series,
-    pfCur, pfConv, pfState, pfSummary, pfTotal, pfSeries };
+    pfCur, pfConv, pfState, pfSummary, pfTotal, pfSeries, pfBook, pfBookTotal };
 });

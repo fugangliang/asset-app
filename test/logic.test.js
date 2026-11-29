@@ -316,3 +316,19 @@ test('ファンド出資: キャリー分（払込なし）は見込み額と受
   // 受取だけ（見込み未入力）でも評価額は0未満にならない
   near(L.pfSummary(pfCtx('2026-01-01'), fund, [carry[1]]).gross, 30);
 });
+test('ファンド出資: 簿価（1.0倍）は払込−分配でNAVを使わず、米ドル建ては直近為替で換算', () => {
+  const jp = { id: 'p', cur: 'JPY', commitment: 1000 }, us = { id: 'u', cur: 'USD', commitment: 100 };
+  const txs = [
+    { fund: 'p', kind: 'call', date: '2024-01-01', amount: 400 },
+    { fund: 'p', kind: 'dist', date: '2025-01-01', amount: 100 },
+    { fund: 'p', kind: 'nav', date: '2025-12-31', amount: 900 },
+    { fund: 'u', kind: 'call', date: '2024-01-01', amount: 10 }];
+  const fx = [['2024-01-01', 140], ['2025-12-31', 150]];
+  const c = pfCtx('2026-01-01', fx);
+  near(L.pfBook(c, jp, txs.filter((t) => t.fund === 'p')), 300);
+  const t = L.pfBookTotal(c, [jp, us], txs);
+  near(t.value, 300 + 1500); assert.equal(t.missing, false); assert.equal(t.items.length, 2);
+  // 為替がなければ合計から外して missing
+  const m = L.pfBookTotal(pfCtx('2026-01-01'), [jp, us], txs);
+  near(m.value, 300); assert.equal(m.missing, true);
+});

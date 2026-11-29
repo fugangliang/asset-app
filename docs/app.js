@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = self.Logic, Sync = self.Sync, Chart = self.Chart;
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const K_DATA = 'asset-app:data', K_SET = 'asset-app:settings', K_PREF = 'asset-app:prefs';
   const ACCOUNTS = [
     { id: 'nisa_t', label: 'NISA つみたて投資枠' }, { id: 'nisa_g', label: 'NISA 成長投資枠' },
@@ -268,11 +268,14 @@
         ${pfCard(c)}`;
     }
     const tot = L.summarize(c, A, ev);
+    const pb = L.pfBookTotal(c, pfList(), S.data.pfTx.filter((x) => !isCarry(x))); // ファンド出資は簿価（1.0倍）で合計に加える
     const syms = Array.from(new Set(ents.map((e) => e.symbol))).map((s) => ({ a: A[s], s: L.summarize(c, A, ev.filter((e) => e.symbol === s)), accs: Array.from(new Set(ents.filter((e) => e.symbol === s).map((e) => e.account))) }))
       .sort((x, y) => y.s.value - x.s.value);
     const groups = S.allocBy === 'account'
       ? ACCOUNTS.map((ac) => ({ label: ac.label, value: L.summarize(c, A, ev.filter((e) => e.account === ac.id)).value })).filter((g) => g.value > 0)
       : syms.map((x) => ({ label: x.a.name, value: x.s.value })).filter((g) => g.value > 0);
+    if (S.allocBy === 'account') { if (pb.value > 0) groups.push({ label: 'ファンド出資', value: pb.value }); }
+    else pb.items.forEach((x) => groups.push({ label: x.fund.name, value: x.value }));
     groups.sort((x, y) => y.value - x.value);
     let alloc = groups;
     if (groups.length > SERIES.length) {
@@ -292,13 +295,14 @@
       </div>
       <div class="card">
         <div class="row"><span class="hero-label">評価額合計${hide ? '（iDeCo除く）' : ''}${S.cur === 'USD' ? '・米ドル換算' : ''}</span><span class="tiny">${esc(priceAsOf())}</span></div>
-        <div class="hero-value num">${money(tot.value)}</div>
+        <div class="hero-value num">${money(tot.value + pb.value)}</div>
+        ${pb.value > 0 || pb.missing ? `<div class="tiny num" style="margin-bottom:4px">うちファンド出資 ${money(pb.value)}（出資額ベース＝1.0倍）${pb.missing ? '・為替なしのファンドは未算入' : ''}</div>` : ''}
         <div class="num ${cls(tot.pnl)}" style="font-weight:600">${sMoney(tot.pnl)}（${sPct(tot.pct)}）<span class="muted small" style="font-weight:400"> 含み損益</span></div>
         ${tot.sells ? `<div class="num small ${cls(tot.realized)}" style="margin-top:2px">${sMoney(tot.realized)}<span class="muted" style="font-weight:400"> 実現損益（売却 ${tot.sells}回・受取 ${money(tot.proceeds)}）</span></div>` : ''}
         <div class="kpis">
           <div class="kpi"><div class="k">IRR（年率）</div><div class="v num ${cls(tot.irr)}">${sPct(tot.irr)}</div></div>
           <div class="kpi"><div class="k">前日比</div><div class="v num ${cls(tot.dayChange)}">${sMoney(tot.dayChange)}</div><div class="s num ${cls(tot.dayChange)}">${sPct(tot.dayPct, 2)}</div></div>
-          <div class="kpi"><div class="k">投資元本</div><div class="v num">${money(tot.cost)}</div>${tot.pendingCost ? `<div class="s muted">約定待ち ${yen(tot.pendingCost)}</div>` : ''}</div>
+          <div class="kpi"><div class="k">投資元本</div><div class="v num">${money(tot.cost + pb.value)}</div>${tot.pendingCost ? `<div class="s muted">約定待ち ${yen(tot.pendingCost)}</div>` : ''}</div>
         </div>
       </div>
       <div class="card">
@@ -322,9 +326,9 @@
             <div class="tiny">IRR ${sPct(x.s.irr)}</div></div></a>`).join('')}
       </div>
       ${pfCard(c)}
-      <p class="tiny" style="text-align:center">IRRは購入・積立を出金、現在の評価額を入金とみなした年率の内部収益率（保有30日未満は非表示）。売却は受取額を入金として反映し、投資元本は口座ごとの平均取得単価で減額。分配金・配当・税は未反映。${S.cur === 'USD' ? '<br>ドル表示：投資元本は各購入日の為替、評価額は直近の為替（ECB参照レート）で換算。円建て資産は為替変動も損益に含まれます。' : ''}</p>`;
+      <p class="tiny" style="text-align:center">IRRは購入・積立を出金、現在の評価額を入金とみなした年率の内部収益率（保有30日未満は非表示）。売却は受取額を入金として反映し、投資元本は口座ごとの平均取得単価で減額。分配金・配当・税は未反映。ファンド出資は出資額ベース（払込−分配・1.0倍）で評価額合計・投資元本・構成に算入し、損益・IRR・前日比・推移チャートには含めない。${S.cur === 'USD' ? '<br>ドル表示：投資元本は各購入日の為替、評価額は直近の為替（ECB参照レート）で換算。円建て資産は為替変動も損益に含まれます。' : ''}</p>`;
   }
-  /** ファンド出資（非上場）のカード。上の評価額合計・IRR・構成には含めない別枠 */
+  /** ファンド出資（非上場）のカード。評価額合計・構成には簿価（払込−分配・1.0倍）で算入。IRR・前日比・推移チャートには含めない */
   function pfCard(c) {
     const funds = pfList();
     if (!funds.length) return '';
@@ -332,7 +336,7 @@
     const hasCarry = S.data.pfTx.some(isCarry), ct = L.pfTotal(c, funds, S.data.pfTx.filter(isCarry));
     const rows = funds.map((f) => ({ f, s: L.pfSummary(c, f, pfTxOf(f.id, 'eq')), k: L.pfSummary(c, f, pfTxOf(f.id, 'carry')) })).sort((x, y) => (y.s.nav || 0) - (x.s.nav || 0));
     return `<div class="card">
-        <div class="row" style="margin-bottom:6px"><h2 style="margin:0">ファンド出資（非上場）</h2><span class="tiny">上の評価額合計には含めません</span></div>
+        <div class="row" style="margin-bottom:6px"><h2 style="margin:0">ファンド出資（非上場）</h2><span class="tiny">評価額合計には出資額ベース（1.0倍）で算入</span></div>
         <div class="hero-label">出資分の評価額（NAV）合計${S.cur === 'USD' ? '・米ドル換算' : ''}</div>
         <div class="hero-value num" style="font-size:28px">${money(t.missing ? null : t.nav)}</div>
         <div class="num ${cls(t.pnl)}" style="font-weight:600">${sMoney(t.pnl)}（${sPct(t.pct)}）<span class="muted small" style="font-weight:400"> 損益（評価額＋分配−払込）</span></div>
@@ -469,7 +473,7 @@
     return `
       <a class="link back" href="#/">‹ ダッシュボード</a>
       <h1 style="margin-bottom:2px">${esc(f.name)}</h1>
-      <div class="tiny" style="margin-bottom:12px">非上場ファンドへの出資・${CUR_LABEL[fc]}・評価額は手入力のNAV（ダッシュボードの評価額合計には含めません）</div>
+      <div class="tiny" style="margin-bottom:12px">非上場ファンドへの出資・${CUR_LABEL[fc]}・ダッシュボードの評価額合計には出資額ベース（払込−分配・1.0倍）で算入。NAVは任意</div>
       ${s.missing || k.missing ? '<div class="banner">為替レートがない日付の入力があり、換算できません。該当の払込・分配に為替を手入力するか、「更新」で為替を取得してください。</div>' : ''}
       <div class="card">
         <div class="row"><span class="hero-label">出資分の評価額（自分の持分）${conv}</span></div>
