@@ -21,6 +21,7 @@ iPhoneで使う個人資産管理PWA。銘柄・購入（日付/数量/単価）
 - 価格取得の失敗を握りつぶさない（`status.json` に記録し、アプリでバナー表示）。
 - `docs/` を変更したら `sw.js` と `app.js` の `VERSION` を同時に上げる（キャッシュ優先のため上げないとiPhoneに反映されない）。
 - data repo は非公開のまま。公開repoへの変更・remote追加はRF確認後。
+- push後は必ず配信を確認する：`curl -s https://fugangliang.github.io/asset-app/sw.js | grep VERSION` が新バージョンになるまで「公開済み」と報告しない。ならない場合は `gh run list -R fugangliang/asset-app -L 3` を見て、失敗（`startup_failure` 等）なら `gh api -X POST repos/fugangliang/asset-app/pages/builds` で再ビルドする。
 
 ## コマンド
 
@@ -52,3 +53,4 @@ iPhoneで使う個人資産管理PWA。銘柄・購入（日付/数量/単価）
 - 2026-11-29 v1.3.0: 「更新」ボタン＝時価の取得起動（`Sync.dispatch`＋`fetchNow`）。data repo の cron は削除。取得停止バナー（30時間）は廃止し、ダッシュボードに「時価の最終取得」時刻を表示。トークンにActions権限がない場合は案内メッセージを出し、既存データの読込のみ行う。`[要確認]` RFがPATに Actions: Read and write を追加／iPhone実機での「更新」動作（Mac側はgh起動で51秒を実測・画面は未目視）。米国株は取引時間中に押しても前営業日終値（取引時間中の途中値は未対応）。
 - 2026-11-29 v1.4.0: ファンド出資（非上場ファンド・PE/VC等）を追加。RF裁定=①評価額はNAV手入力 ②成績は自分の出資分（IRR・TVPI・DPI・RVPI・未払込コミットメント。ファンド全体の公表成績は扱わない）③円建て／米ドル建てをファンドごとに選択 ④ダッシュボードは別枠表示（評価額合計に含めない）。データ=`S.data.pfunds`（id→{name,cur,commitment}）＋`S.data.pfTx`（kind=`call`払込/`dist`分配/`nav`、amountはファンド通貨、fxは円/ドルの任意上書き）。旧データは `norm()` で補完。計算=`logic.js` の `pfState/pfSummary/pfTotal/pfSeries`（同日のNAVは当日の払込・分配を反映済み扱い）。ファンド名は `watchlist.json` に載せない（端末内＋暗号化バックアップのみ）。画面=`#/pf/<id>`・`#/pfnew`・`#/pfedit/<id>`・`#/pftx/<id>/<kind>`・`#/pftxedit/<txid>`。テスト35件。Macのヘッドレス表示でデモデータを目視確認。`[要確認]` iPhone実機での入力・表示／キャリー（成功報酬）を扱うか／分配の源泉税の扱い。
 - 2026-11-29 v1.5.0: ファンド出資を「出資分」と「キャリー分」に分離（RF指示。対象は3号・4号・5号の3ファンド＝RFがiPhoneで登録）。`pfTx` に `part:'carry'` を追加（無印=出資分）。キャリー分は `nav`=未受取の見込み額（手入力）・`dist`=受取のみ（払込なし）。出資分のIRR・TVPI・DPI・チャートにキャリーは含めず、キャリーは見込み額・受取累計・合計（`pfSummary().gross`）を別表示。受取を記録すると次の見込み額更新まで同額を差し引く。画面=`#/pftx/<id>/<nav|dist>/carry`。テスト36件。`[要確認]` キャリー持分に払込（GP出資等）がある場合の扱い／キャリーの見込み額に税引前後どちらを入れるか／iPhone実機。
+- 2026-11-29: v1.4.0・v1.5.0 のpush後、GitHub Pagesのビルドが2回とも `startup_failure` で失敗し、配信がv1.3.0のままだった（RF指摘で判明。push後の配信確認を怠ったのが原因）。再ビルド要求で v1.5.0 の配信を確認。上記「絶対規則」に配信確認を追加。iPhone側は、配信後にアプリを開く→閉じる→もう一度開くで新バージョンになる（1回目の起動で裏で取得、2回目から反映）。
